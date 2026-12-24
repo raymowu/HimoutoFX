@@ -44,6 +44,32 @@ struct CurrencyResult {
     std::string error;
 };
 
+struct WatchlistPair {
+    std::string base;
+    std::string quote;
+};
+
+std::string watchlistPairKey(const WatchlistPair& pair) {
+    return pair.base + " / " + pair.quote;
+}
+
+bool watchlistContains(const std::vector<WatchlistPair>& watchlist,
+    const std::string& base, const std::string& quote) {
+    return std::any_of(watchlist.begin(), watchlist.end(),
+        [&base, &quote](const WatchlistPair& pair) {
+            return pair.base == base && pair.quote == quote;
+        });
+}
+
+bool eraseWatchlistPair(std::vector<WatchlistPair>& watchlist,
+    const std::size_t index) {
+    if (index >= watchlist.size()) {
+        return false;
+    }
+    watchlist.erase(watchlist.begin() + static_cast<std::ptrdiff_t>(index));
+    return true;
+}
+
 struct RateResult {
     std::vector<RatePoint> history;
     std::string error;
@@ -408,6 +434,8 @@ int main() {
     std::string rateError;
     std::string baseCode;
     std::string quoteCode;
+    std::vector<WatchlistPair> watchlist;
+    std::size_t selectedWatchlistIndex = 0;
     bool currencyLoading = true;
     bool ratesLoading = false;
     std::future<CurrencyResult> currencyRequest = std::async(std::launch::async, fetchCurrencies);
@@ -493,6 +521,52 @@ int main() {
         ImGui::Separator();
         ImGui::Spacing();
 
+        ImGui::BeginChild("watchlist_sidebar", ImVec2(220.0f, 0.0f), true);
+        ImGui::Text("WATCHLIST");
+        ImGui::Spacing();
+
+        if (watchlist.empty()) {
+            ImGui::TextDisabled("No saved pairs");
+            ImGui::TextWrapped("Choose a pair, then add it to your watchlist.");
+        }
+        else {
+            for (std::size_t index = 0; index < watchlist.size(); ++index) {
+                ImGui::PushID(static_cast<int>(index));
+                const bool selected = index == selectedWatchlistIndex;
+                if (ImGui::Selectable(watchlistPairKey(watchlist[index]).c_str(), selected,
+                    0, ImVec2(0.0f, 34.0f))) {
+                    selectedWatchlistIndex = index;
+                    baseCode = watchlist[index].base;
+                    quoteCode = watchlist[index].quote;
+                    requestRates();
+                }
+                ImGui::PopID();
+            }
+
+            ImGui::Spacing();
+            if (!watchlist.empty()) {
+                if (ImGui::Button("Remove selected", ImVec2(-1.0f, 0.0f)) &&
+                    selectedWatchlistIndex < watchlist.size()) {
+                    eraseWatchlistPair(watchlist, selectedWatchlistIndex);
+                    if (watchlist.empty()) {
+                        selectedWatchlistIndex = 0;
+                    }
+                    else {
+                        if (selectedWatchlistIndex >= watchlist.size()) {
+                            selectedWatchlistIndex = watchlist.size() - 1;
+                        }
+                        baseCode = watchlist[selectedWatchlistIndex].base;
+                        quoteCode = watchlist[selectedWatchlistIndex].quote;
+                        requestRates();
+                    }
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+        ImGui::BeginChild("pair_view", ImVec2(0.0f, 0.0f), false);
+
         if (currencyLoading) {
             ImGui::TextDisabled("Loading supported currencies from Frankfurter...");
         }
@@ -525,6 +599,20 @@ int main() {
             selectionChanged = drawCurrencyCombo("##quote_currency", quoteCode, baseCode, currencies) || selectionChanged;
             ImGui::SameLine(0.0f, 24.0f);
             const bool refreshRequested = ImGui::Button("Refresh rates");
+            ImGui::SameLine(0.0f, 8.0f);
+
+            const bool alreadyWatched = watchlistContains(watchlist, baseCode, quoteCode);
+            if (alreadyWatched) {
+                ImGui::BeginDisabled();
+            }
+            const bool addRequested = ImGui::Button("Add to watchlist");
+            if (alreadyWatched) {
+                ImGui::EndDisabled();
+            }
+            if (addRequested && !alreadyWatched) {
+                watchlist.push_back({baseCode, quoteCode});
+                selectedWatchlistIndex = watchlist.size() - 1;
+            }
 
             if (selectionChanged || refreshRequested) {
                 requestRates();
@@ -554,6 +642,7 @@ int main() {
             }
         }
 
+        ImGui::EndChild();
         ImGui::End();
 
         ImGui::Render();
