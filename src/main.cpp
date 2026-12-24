@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -25,6 +27,8 @@
 #include <backends/imgui_impl_opengl3.h>
 #include <nlohmann/json.hpp>
 
+#include "data.h"
+
 namespace {
 
 using Json = nlohmann::json;
@@ -32,11 +36,6 @@ using Json = nlohmann::json;
 struct Currency {
     std::string code;
     std::string name;
-};
-
-struct RatePoint {
-    std::string date;
-    double rate;
 };
 
 struct CurrencyResult {
@@ -68,6 +67,79 @@ bool eraseWatchlistPair(std::vector<WatchlistPair>& watchlist,
     }
     watchlist.erase(watchlist.begin() + static_cast<std::ptrdiff_t>(index));
     return true;
+}
+
+std::filesystem::path watchlistPath() {
+    return std::filesystem::path(DATA_DIR) / "watchlist.json";
+}
+
+std::vector<WatchlistPair> loadWatchlist() {
+    std::vector<WatchlistPair> watchlist;
+    std::ifstream file(watchlistPath());
+    if (!file) {
+        return watchlist;
+    }
+
+    try {
+        Json document;
+        file >> document;
+        if (!document.is_array()) {
+            return watchlist;
+        }
+
+        for (const Json& item : document) {
+            if (!item.is_object() || !item.contains("base") || !item.contains("quote")) {
+                continue;
+            }
+            if (!item["base"].is_string() || !item["quote"].is_string()) {
+                continue;
+            }
+
+            const WatchlistPair pair{
+                item["base"].get<std::string>(),
+                item["quote"].get<std::string>()
+            };
+            if (!pair.base.empty() && !pair.quote.empty() && pair.base != pair.quote &&
+                !watchlistContains(watchlist, pair.base, pair.quote)) {
+                watchlist.push_back(pair);
+            }
+        }
+    }
+    catch (const std::exception& error) {
+        std::cerr << "Could not load watchlist: " << error.what() << '\n';
+    }
+    return watchlist;
+}
+
+void saveWatchlist(const std::vector<WatchlistPair>& watchlist) {
+    std::error_code error;
+    std::filesystem::create_directories(watchlistPath().parent_path(), error);
+
+    Json document = Json::array();
+    for (const WatchlistPair& pair : watchlist) {
+        document.push_back({{"base", pair.base}, {"quote", pair.quote}});
+    }
+
+    const std::filesystem::path destination = watchlistPath();
+    const std::filesystem::path temporary = destination.string() + ".tmp";
+    std::ofstream file(temporary, std::ios::trunc);
+    if (!file) {
+        std::cerr << "Could not open watchlist file for writing: " << destination << '\n';
+        return;
+    }
+    file << document.dump(2);
+    file.close();
+
+    if (!file) {
+        std::cerr << "Could not write watchlist file: " << destination << '\n';
+        return;
+    }
+
+    std::filesystem::remove(destination, error);
+    std::filesystem::rename(temporary, destination, error);
+    if (error) {
+        std::cerr << "Could not save watchlist: " << error.message() << '\n';
+    }
 }
 
 struct RateResult {
@@ -200,44 +272,71 @@ CurrencyResult fetchCurrencies() {
     }
 }
 
-RateResult fetchRateHistory(const std::string& base, const std::string& quote) {
-    try {
-        if (base == quote) {
-            throw std::runtime_error("Choose two different currencies");
-        }
-
-        const auto end = std::chrono::system_clock::now();
-        const auto start = end - std::chrono::hours(24 * 365);
-        const std::string path = "/v1/" + formatUtcDate(start) + ".." + formatUtcDate(end) +
-            "?base=" + base + "&symbols=" + quote;
-        const Json response = Json::parse(httpGet(path));
-        const auto rates = response.find("rates");
-        if (rates == response.end() || !rates->is_object()) {
-            throw std::runtime_error("Frankfurter returned no historical rates for this pair");
-        }
-
-        RateResult result;
-        for (auto item = rates->begin(); item != rates->end(); ++item) {
-            const auto quoteRate = item.value().find(quote);
-            if (quoteRate != item.value().end() && quoteRate->is_number()) {
-                const double value = quoteRate->get<double>();
-                if (std::isfinite(value)) {
-                    result.history.push_back({item.key(), value});
-                }
-            }
-        }
-        if (result.history.empty()) {
-            throw std::runtime_error("No rates were returned for this currency pair");
-        }
-        return result;
+RateResult fetchRateHistory(const std::string& base, const std::string& quote, bool refresh) {
+    if (base == quote) {
+        return {{}, "Choose two different currencies"};
     }
-    catch (const std::exception& error) {
-        return {{}, error.what()};
-    }
+
+    FullHistoryResult result = loadFullHistory(DATA_DIR, base, quote, refresh);
+    return {std::move(result.history), std::move(result.error)};
 }
 
 std::string currencyLabel(const Currency& currency) {
     return currency.code + " - " + currency.name;
+}
+
+enum class ChartRange {
+    OneDay,
+    OneMonth,
+    OneYear,
+    TenYears,
+    All
+};
+
+std::vector<RatePoint> historyForRange(const std::vector<RatePoint>& history, ChartRange range) {
+    if (history.empty() || range == ChartRange::All) {
+        return history;
+    }
+
+    const std::string& latestDate = history.back().date;
+    if (latestDate.size() != 10) {
+        return history;
+    }
+
+    std::tm latest{};
+    latest.tm_year = std::stoi(latestDate.substr(0, 4)) - 1900;
+    latest.tm_mon = std::stoi(latestDate.substr(5, 2)) - 1;
+    latest.tm_mday = std::stoi(latestDate.substr(8, 2));
+    latest.tm_isdst = -1;
+
+    std::time_t latestTime = std::mktime(&latest);
+    if (latestTime == static_cast<std::time_t>(-1)) {
+        return history;
+    }
+
+    std::chrono::hours lookback;
+    switch (range) {
+    case ChartRange::OneDay: lookback = std::chrono::hours(24); break;
+    case ChartRange::OneMonth: lookback = std::chrono::hours(24 * 30); break;
+    case ChartRange::OneYear: lookback = std::chrono::hours(24 * 365); break;
+    case ChartRange::TenYears: lookback = std::chrono::hours(24 * 365 * 10); break;
+    case ChartRange::All: return history;
+    }
+
+    const std::time_t cutoffTime = latestTime - std::chrono::duration_cast<std::chrono::seconds>(lookback).count();
+    std::tm cutoff{};
+    if (localtime_s(&cutoff, &cutoffTime) != 0) {
+        return history;
+    }
+
+    char cutoffDate[11]{};
+    if (std::strftime(cutoffDate, sizeof(cutoffDate), "%Y-%m-%d", &cutoff) == 0) {
+        return history;
+    }
+
+    const auto begin = std::lower_bound(history.begin(), history.end(), std::string(cutoffDate),
+        [](const RatePoint& point, const std::string& date) { return point.date < date; });
+    return std::vector<RatePoint>(begin, history.end());
 }
 
 constexpr float kComboWidth = 270.0f;
@@ -323,9 +422,27 @@ void drawRateChart(const std::vector<RatePoint>& history) {
     const ImU32 lineColor = IM_COL32(85, 190, 255, 255);
 
     drawList->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), panelColor, 8.0f);
-    if (history.size() < 2 || size.x < 160.0f || size.y < 120.0f) {
+    if (history.empty() || size.x < 160.0f || size.y < 120.0f) {
         drawList->AddText(ImVec2(origin.x + 20.0f, origin.y + 20.0f), textColor,
             history.empty() ? "No historical observations are available." : "Chart area is too small.");
+        ImGui::Dummy(size);
+        return;
+    }
+
+    if (history.size() == 1) {
+        const float left = origin.x + 78.0f;
+        const float right = origin.x + size.x - 20.0f;
+        const float top = origin.y + 22.0f;
+        const float bottom = origin.y + size.y - 42.0f;
+        const float y = (top + bottom) * 0.5f;
+        const char* date = history.front().date.c_str();
+        char label[32];
+        std::snprintf(label, sizeof(label), "%.4f", history.front().rate);
+        drawList->AddLine(ImVec2(left, y), ImVec2(right, y), gridColor, 1.0f);
+        drawList->AddCircleFilled(ImVec2((left + right) * 0.5f, y), 5.0f, lineColor);
+        drawList->AddText(ImVec2(origin.x + 10.0f, y - 7.0f), textColor, label);
+        const ImVec2 labelSize = ImGui::CalcTextSize(date);
+        drawList->AddText(ImVec2((left + right) * 0.5f - labelSize.x * 0.5f, bottom + 12.0f), textColor, date);
         ImGui::Dummy(size);
         return;
     }
@@ -434,15 +551,20 @@ int main() {
     std::string rateError;
     std::string baseCode;
     std::string quoteCode;
-    std::vector<WatchlistPair> watchlist;
+    std::vector<WatchlistPair> watchlist = loadWatchlist();
     std::size_t selectedWatchlistIndex = 0;
+    if (!watchlist.empty()) {
+        baseCode = watchlist.front().base;
+        quoteCode = watchlist.front().quote;
+    }
+    ChartRange chartRange = ChartRange::OneYear;
     bool currencyLoading = true;
     bool ratesLoading = false;
     std::future<CurrencyResult> currencyRequest = std::async(std::launch::async, fetchCurrencies);
     std::vector<std::pair<std::uint64_t, std::future<RateResult>>> rateRequests;
     std::uint64_t currentRateRequest = 0;
 
-    auto requestRates = [&]() {
+    auto requestRates = [&](bool refresh = false) {
         if (baseCode.empty() || quoteCode.empty()) {
             return;
         }
@@ -453,8 +575,8 @@ int main() {
         const std::string requestedBase = baseCode;
         const std::string requestedQuote = quoteCode;
         rateRequests.emplace_back(currentRateRequest,
-            std::async(std::launch::async, [requestedBase, requestedQuote]() {
-                return fetchRateHistory(requestedBase, requestedQuote);
+            std::async(std::launch::async, [requestedBase, requestedQuote, refresh]() {
+                return fetchRateHistory(requestedBase, requestedQuote, refresh);
             }));
     };
 
@@ -484,6 +606,16 @@ int main() {
                     currencyError = "Frankfurter must provide at least two currencies to compare.";
                 }
                 else {
+                    const auto persistedPair = std::find_if(watchlist.begin(), watchlist.end(),
+                        [&hasCode](const WatchlistPair& pair) {
+                            return hasCode(pair.base) && hasCode(pair.quote);
+                        });
+                    if (persistedPair != watchlist.end()) {
+                        baseCode = persistedPair->base;
+                        quoteCode = persistedPair->quote;
+                        selectedWatchlistIndex = static_cast<std::size_t>(
+                            std::distance(watchlist.begin(), persistedPair));
+                    }
                     requestRates();
                 }
             }
@@ -548,6 +680,7 @@ int main() {
                 if (ImGui::Button("Remove selected", ImVec2(-1.0f, 0.0f)) &&
                     selectedWatchlistIndex < watchlist.size()) {
                     eraseWatchlistPair(watchlist, selectedWatchlistIndex);
+                    saveWatchlist(watchlist);
                     if (watchlist.empty()) {
                         selectedWatchlistIndex = 0;
                     }
@@ -599,8 +732,8 @@ int main() {
             selectionChanged = drawCurrencyCombo("##quote_currency", quoteCode, baseCode, currencies) || selectionChanged;
             ImGui::SameLine(0.0f, 24.0f);
             const bool refreshRequested = ImGui::Button("Refresh rates");
-            ImGui::SameLine(0.0f, 8.0f);
 
+            ImGui::SameLine(0.0f, 8.0f);
             const bool alreadyWatched = watchlistContains(watchlist, baseCode, quoteCode);
             if (alreadyWatched) {
                 ImGui::BeginDisabled();
@@ -612,14 +745,18 @@ int main() {
             if (addRequested && !alreadyWatched) {
                 watchlist.push_back({baseCode, quoteCode});
                 selectedWatchlistIndex = watchlist.size() - 1;
+                saveWatchlist(watchlist);
             }
 
-            if (selectionChanged || refreshRequested) {
-                requestRates();
+            if (refreshRequested) {
+                requestRates(true);
+            }
+            else if (selectionChanged) {
+                requestRates(false);
             }
 
             ImGui::Spacing();
-            ImGui::TextDisabled("Daily reference rates for the past 12 months; Frankfurter is not a live tick feed.");
+            ImGui::TextDisabled("Full historical reference rates; Frankfurter is not a live tick feed.");
             ImGui::Separator();
 
             if (ratesLoading) {
@@ -635,8 +772,28 @@ int main() {
                 ImGui::SameLine();
                 ImGui::TextDisabled("As of %s  |  %zu daily observations",
                     latest.date.c_str(), history.size());
+                ImGui::Spacing();
+                const char* rangeLabels[] = {"1D", "1M", "1Y", "10Y", "All"};
+                for (int rangeIndex = 0; rangeIndex < 5; ++rangeIndex) {
+                    if (rangeIndex > 0) {
+                        ImGui::SameLine();
+                    }
+                    ImGui::PushID(rangeIndex);
+                    const bool selected = static_cast<int>(chartRange) == rangeIndex;
+                    if (selected) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.37f, 0.55f, 1.0f));
+                    }
+                    if (ImGui::SmallButton(rangeLabels[rangeIndex])) {
+                        chartRange = static_cast<ChartRange>(rangeIndex);
+                    }
+                    if (selected) {
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::PopID();
+                }
+
                 ImGui::BeginChild("rate_chart", ImVec2(0.0f, -28.0f), true);
-                drawRateChart(history);
+                drawRateChart(historyForRange(history, chartRange));
                 ImGui::EndChild();
                 ImGui::TextDisabled("Source: Frankfurter API, based on daily reference exchange rates.");
             }
